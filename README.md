@@ -20,8 +20,8 @@ This approach allows the model to:
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/git-rlm.git
-cd git-rlm
+git clone https://github.com/mohamedAtoui/Git-RLMs.git
+cd Git-RLMs
 
 # Install with pip
 pip install -e .
@@ -232,9 +232,13 @@ Based on the RLM paper and typical git analysis tasks:
 - o1, o1-mini, o3-mini
 
 **Anthropic:**
+- claude-opus-4-5-20251101, claude-sonnet-4-20250514
 - claude-3-5-sonnet-latest, claude-3-5-haiku-latest
-- claude-3-opus-latest
-- claude-sonnet-4-20250514
+- claude-3-opus-latest, claude-3-sonnet-20240229, claude-3-haiku-20240307
+
+Short aliases `claude-sonnet`, `claude-haiku` and `claude-opus` resolve to the
+matching `-latest` id. The full priced list lives in
+`src/git_rlm/clients/anthropic.py`.
 
 ## Trajectory Logging
 
