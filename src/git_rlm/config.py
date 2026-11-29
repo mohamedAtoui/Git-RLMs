@@ -28,6 +28,8 @@ class GitRLMConfig:
     max_sub_calls: int = 100
     max_cost_usd: float = 5.0
     timeout_seconds: int = 300
+    execution_timeout_seconds: float = 30
+    execution_memory_mb: int = 512
     max_tool_output_chars: int = 50000
     log_trajectories: bool = True
     log_dir: Path = field(default_factory=lambda: Path("./logs"))

@@ -63,6 +63,12 @@ class GitTools:
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                env={
+                    "PATH": os.defpath,
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_OPTIONAL_LOCKS": "0",
+                },
             )
 
             output = result.stdout
@@ -94,17 +100,13 @@ class GitTools:
         if path is None:
             return None
 
-        # Normalize and check for traversal
-        normalized = os.path.normpath(path)
-        if normalized.startswith("..") or normalized.startswith("/"):
-            # Allow absolute paths only if within repo
-            abs_path = Path(path).resolve() if path.startswith("/") else None
-            if abs_path and not str(abs_path).startswith(str(self.repo_path)):
-                raise ValueError(f"Path outside repository: {path}")
-            if not path.startswith("/"):
-                raise ValueError(f"Invalid path (directory traversal): {path}")
-
-        return path
+        candidate = Path(path)
+        resolved = (self.repo_path / candidate).resolve()
+        try:
+            relative = resolved.relative_to(self.repo_path)
+        except ValueError as exc:
+            raise ValueError(f"Invalid path outside repository: {path}") from exc
+        return relative.as_posix()
 
     # ==================== Priority 1: Core Tools ====================
 
@@ -133,7 +135,8 @@ class GitTools:
         path = self._sanitize_path(path)
 
         cmd = [
-            "git", "log",
+            "git",
+            "log",
             f"-{n}",
             "--format=%H|%an|%ae|%ad|%s",
             "--date=short",
@@ -183,7 +186,7 @@ class GitTools:
         if not re.match(r"^[a-fA-F0-9]{4,40}$", commit_hash):
             raise ValueError(f"Invalid commit hash: {commit_hash}")
 
-        cmd = ["git", "show", commit_hash, "--stat", "--patch"]
+        cmd = ["git", "show", "--no-ext-diff", "--no-textconv", commit_hash, "--stat", "--patch"]
         return self._run_command(cmd)
 
     def git_diff(
@@ -204,7 +207,10 @@ class GitTools:
         """
         path = self._sanitize_path(path)
 
-        cmd = ["git", "diff", ref1]
+        for ref in (ref1, ref2):
+            if ref is not None and (ref.startswith("-") or not re.fullmatch(r"[\w./@~^{}-]+", ref)):
+                raise ValueError(f"Invalid git reference: {ref}")
+        cmd = ["git", "diff", "--no-ext-diff", "--no-textconv", ref1]
         if ref2:
             cmd.append(ref2)
         if path:
@@ -239,7 +245,7 @@ class GitTools:
             raise ValueError(f"Not a file: {path}")
 
         # Security check
-        if not str(file_path.resolve()).startswith(str(self.repo_path)):
+        if not file_path.resolve().is_relative_to(self.repo_path):
             raise ValueError(f"Path outside repository: {path}")
 
         content = file_path.read_text(errors="replace")
@@ -259,7 +265,10 @@ class GitTools:
             content = "\n".join(lines)
 
         if len(content) > self.max_output_chars:
-            content = content[: self.max_output_chars] + f"\n\n[Truncated at {self.max_output_chars} chars]"
+            content = (
+                content[: self.max_output_chars]
+                + f"\n\n[Truncated at {self.max_output_chars} chars]"
+            )
 
         return content
 
@@ -283,7 +292,7 @@ class GitTools:
         """
         path = self._sanitize_path(path)
 
-        cmd = ["git", "grep", "-n", "-I", "--no-color", pattern]
+        cmd = ["git", "grep", "-n", "-I", "--no-color", "-e", pattern]
 
         if path:
             cmd.extend(["--", path])
@@ -327,10 +336,11 @@ class GitTools:
         if path is None:
             raise ValueError("Path is required")
 
-        cmd = ["git", "blame", "--line-porcelain", path]
+        cmd = ["git", "blame", "--line-porcelain"]
         if start_line and end_line:
             cmd.extend(["-L", f"{start_line},{end_line}"])
 
+        cmd.extend(["--", path])
         output = self._run_command(cmd)
 
         # Parse porcelain format into readable format
@@ -348,7 +358,9 @@ class GitTools:
                 current_author = line[7:]
             elif line.startswith("\t"):
                 content = line[1:]
-                lines.append(f"{current_line_num:4d} {current_commit} ({current_author}): {content}")
+                lines.append(
+                    f"{current_line_num:4d} {current_commit} ({current_author}): {content}"
+                )
 
         return "\n".join(lines)
 
@@ -388,7 +400,7 @@ class GitTools:
         """
         path = self._sanitize_path(path) or "."
 
-        cmd = ["git", "ls-files", path]
+        cmd = ["git", "ls-files", "--", path]
         output = self._run_command(cmd)
 
         files = output.strip().split("\n")
@@ -440,7 +452,9 @@ class GitTools:
         stats["file_count"] = str(len(files))
 
         # First and last commit dates
-        result = self._run_command(["git", "log", "--reverse", "--format=%ad", "--date=short", "-1"])
+        result = self._run_command(
+            ["git", "log", "--reverse", "--format=%ad", "--date=short", "-1"]
+        )
         stats["first_commit_date"] = result.strip()
 
         result = self._run_command(["git", "log", "--format=%ad", "--date=short", "-1"])
@@ -475,7 +489,7 @@ class GitTools:
         return {
             "git_log": {
                 "signature": "(n=20, path=None, author=None, since=None, until=None, grep=None)",
-                "description": "Get commit history. Filter by path, author, date range, or message pattern.",
+                "description": "Get history filtered by path, author, date or message.",
             },
             "git_show": {
                 "signature": "(commit_hash)",
@@ -483,7 +497,7 @@ class GitTools:
             },
             "git_diff": {
                 "signature": "(ref1, ref2=None, path=None)",
-                "description": "Compare changes between refs (commits, branches, tags). If ref2 is None, compares to working tree.",
+                "description": "Compare refs, or a ref with the working tree when ref2 is omitted.",
             },
             "read_file": {
                 "signature": "(path, start_line=None, end_line=None)",
@@ -515,10 +529,10 @@ class GitTools:
             },
             "get_repo_stats": {
                 "signature": "()",
-                "description": "Get repository statistics: commits, contributors, files, date range.",
+                "description": "Get commit, contributor, file and date statistics.",
             },
             "llm_query": {
                 "signature": "(prompt)",
-                "description": "Query the sub-LLM for analysis. Use for summarizing large outputs or complex reasoning.",
+                "description": "Ask the sub-model to analyse an excerpt.",
             },
         }
