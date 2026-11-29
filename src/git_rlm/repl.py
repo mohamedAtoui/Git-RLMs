@@ -1,10 +1,22 @@
-"""Sandboxed Python REPL environment for Git-RLM."""
+"""Resource-bounded Python worker with parent-side repository tools.
 
-import io
+Process separation and an AST guard reduce accidental damage. They are not an
+OS security boundary: run the application in a container for hostile input.
+"""
+
+import json
+import os
+import queue
+import signal
+import subprocess
 import sys
-import traceback
-from contextlib import redirect_stdout, redirect_stderr
-from typing import Any, Callable
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import psutil
 
 from git_rlm.clients.base import BaseLLMClient
 from git_rlm.result import ExecutionResult
@@ -12,294 +24,193 @@ from git_rlm.tools import GitTools
 
 
 class GitREPL:
-    """Sandboxed Python execution environment with variable persistence.
-
-    The REPL provides a controlled environment where the LLM can execute
-    Python code with access to git tools and sub-LLM queries.
-    """
-
-    # Builtins allowed in the sandbox
-    ALLOWED_BUILTINS = {
-        "abs", "all", "any", "bool", "chr", "dict", "dir", "divmod",
-        "enumerate", "filter", "float", "format", "frozenset", "getattr",
-        "hasattr", "hash", "hex", "int", "isinstance", "issubclass",
-        "iter", "len", "list", "map", "max", "min", "next", "oct",
-        "ord", "pow", "print", "range", "repr", "reversed", "round",
-        "set", "slice", "sorted", "str", "sum", "tuple", "type", "zip",
-    }
+    """Keep variables in a credential-free worker, never in the host interpreter."""
 
     def __init__(
         self,
         tools: GitTools,
         sub_llm: BaseLLMClient | None = None,
         max_output_chars: int = 50000,
+        timeout_seconds: float = 30,
+        memory_mb: int = 512,
+        max_sub_calls: int = 100,
     ):
-        """Initialize the REPL environment.
-
-        Args:
-            tools: GitTools instance for repository operations.
-            sub_llm: LLM client for sub-queries (optional).
-            max_output_chars: Maximum characters for captured output.
-        """
+        if timeout_seconds <= 0 or memory_mb < 64 or max_output_chars <= 0:
+            raise ValueError("Use a positive deadline/output limit and at least 64 MiB")
         self.tools = tools
         self.sub_llm = sub_llm
         self.max_output_chars = max_output_chars
-
-        # Persistent variables across executions
-        self.globals: dict[str, Any] = {}
-
-        # Statistics
+        self.timeout_seconds = timeout_seconds
+        self.memory_mb = memory_mb
+        self.max_sub_calls = max_sub_calls
         self.sub_call_count = 0
         self.execution_count = 0
+        self._process = None
+        self._directory = None
+        self._messages = queue.Queue()
+        self._tool_names = set(tools.get_tool_descriptions()) - {"llm_query"}
+        if sub_llm is not None:
+            self._tool_names.add("llm_query")
 
-        # Initialize the execution environment
-        self._setup_environment()
+    def _start(self):
+        if os.name != "posix":
+            raise RuntimeError("Resource-bounded execution requires Linux or macOS")
+        self._directory = tempfile.TemporaryDirectory(prefix="git-rlm-worker-")
+        self._messages = queue.Queue()
+        self._process = subprocess.Popen(
+            [sys.executable, "-I", str(Path(__file__).with_name("worker.py"))],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            cwd=self._directory.name,
+            env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+            start_new_session=True,
+        )
+        process, messages = self._process, self._messages
 
-    def _setup_environment(self) -> None:
-        """Set up the sandboxed execution environment."""
-        # Create restricted builtins
-        import builtins
-        safe_builtins = {
-            name: getattr(builtins, name)
-            for name in self.ALLOWED_BUILTINS
-            if hasattr(builtins, name)
-        }
+        def read():
+            try:
+                for line in process.stdout:
+                    if len(line) > 2_000_000:
+                        break
+                    messages.put(json.loads(line))
+            except (ValueError, OSError):
+                pass
+            messages.put({"type": "exit"})
 
-        # Add essential imports that are safe
-        safe_builtins["__import__"] = self._restricted_import
+        memory_limit = self.memory_mb * 1024 * 1024
 
-        # Base globals with restricted builtins
-        self.globals = {
-            "__builtins__": safe_builtins,
-            "__name__": "__repl__",
-        }
+        def monitor_memory():
+            child = psutil.Process(process.pid)
+            while process.poll() is None:
+                try:
+                    if child.memory_info().rss > memory_limit:
+                        messages.put({"type": "memory"})
+                        os.killpg(process.pid, signal.SIGKILL)
+                        break
+                except (psutil.Error, OSError):
+                    break
+                time.sleep(0.02)
 
-        # Add git tools
-        self.globals.update({
-            "git_log": self.tools.git_log,
-            "git_show": self.tools.git_show,
-            "git_diff": self.tools.git_diff,
-            "git_blame": self.tools.git_blame,
-            "read_file": self.tools.read_file,
-            "search_code": self.tools.search_code,
-            "get_file_at": self.tools.get_file_at,
-            "list_files": self.tools.list_files,
-            "get_branches": self.tools.get_branches,
-            "get_tags": self.tools.get_tags,
-            "get_repo_stats": self.tools.get_repo_stats,
-        })
-
-        # Add llm_query if sub_llm is available
-        if self.sub_llm:
-            self.globals["llm_query"] = self._make_llm_query
-
-        # Add repository context info
-        self.globals["context_info"] = self._get_context_info()
-
-        # Pre-import safe modules
-        import re
-        import json
-        from collections import Counter, defaultdict
-        from datetime import datetime, timedelta
-
-        self.globals.update({
-            "re": re,
-            "json": json,
-            "Counter": Counter,
-            "defaultdict": defaultdict,
-            "datetime": datetime,
-            "timedelta": timedelta,
-        })
-
-    def _restricted_import(
-        self,
-        name: str,
-        globals: dict | None = None,
-        locals: dict | None = None,
-        fromlist: tuple = (),
-        level: int = 0,
-    ) -> Any:
-        """Restricted import that only allows safe modules.
-
-        Args:
-            name: Module name to import.
-            globals: Global namespace.
-            locals: Local namespace.
-            fromlist: Names to import from module.
-            level: Relative import level.
-
-        Returns:
-            Imported module.
-
-        Raises:
-            ImportError: If module is not in allowed list.
-        """
-        allowed_modules = {
-            "re", "json", "math", "string", "collections",
-            "datetime", "itertools", "functools", "operator",
-            "textwrap", "difflib",
-        }
-
-        if name.split(".")[0] not in allowed_modules:
-            raise ImportError(f"Import of '{name}' is not allowed in the sandbox")
-
-        return __import__(name, globals, locals, fromlist, level)
-
-    def _get_context_info(self) -> dict[str, Any]:
-        """Get repository context information.
-
-        Returns:
-            Dictionary with repository metadata.
-        """
-        try:
-            stats_output = self.tools.get_repo_stats()
-            lines = stats_output.split("\n")
-            info = {}
-            for line in lines:
-                if ":" in line and not line.startswith(" "):
-                    key, value = line.split(":", 1)
-                    key = key.strip().lower().replace(" ", "_")
-                    info[key] = value.strip()
-            return info
-        except Exception:
-            return {"repo_path": str(self.tools.repo_path)}
-
-    def _make_llm_query(self, prompt: str) -> str:
-        """Make a sub-LLM query.
-
-        Args:
-            prompt: The prompt to send to the sub-LLM.
-
-        Returns:
-            The LLM's response text.
-
-        Raises:
-            RuntimeError: If sub_llm is not configured.
-        """
-        if not self.sub_llm:
-            raise RuntimeError("Sub-LLM not configured")
-
-        self.sub_call_count += 1
-
-        messages = [
+        threading.Thread(target=read, daemon=True).start()
+        threading.Thread(target=monitor_memory, daemon=True).start()
+        self._send(
             {
-                "role": "system",
-                "content": (
-                    "You are a helpful assistant analyzing git repository data. "
-                    "Provide concise, accurate responses. Focus on extracting "
-                    "the specific information requested."
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ]
+                "memory_mb": self.memory_mb,
+                "tools": sorted(self._tool_names),
+                "context_info": {"repo_path": str(self.tools.repo_path)},
+            }
+        )
+        if self._messages.get(timeout=5).get("type") != "ready":
+            self.close()
+            raise RuntimeError("Worker failed to initialize its resource limits")
 
-        response = self.sub_llm.complete(messages)
-        return response.content
+    def _send(self, value):
+        self._process.stdin.write(json.dumps(value) + "\n")
+        self._process.stdin.flush()
+
+    def _dispatch(self, message, destination):
+        """Service only the explicit read-only tool allowlist; never accept objects."""
+        try:
+            name = message["name"]
+            if name not in self._tool_names:
+                raise ValueError("Unknown worker tool")
+            if name == "llm_query":
+                if self.sub_call_count >= self.max_sub_calls:
+                    raise RuntimeError("Sub-call limit reached")
+                self.sub_call_count += 1
+                response = self.sub_llm.complete(
+                    [
+                        {"role": "system", "content": "Analyse repository data concisely."},
+                        {"role": "user", "content": message["args"][0]},
+                    ]
+                )
+                value = response.content
+            else:
+                value = getattr(self.tools, name)(*message["args"], **message["kwargs"])
+            destination.put({"value": value})
+        except Exception as exc:
+            destination.put({"error": f"{type(exc).__name__}: {exc}"})
+
+    def _request(self, command):
+        if self._process is None:
+            self._start()
+        deadline = time.monotonic() + self.timeout_seconds
+        self._send(command)
+        while True:
+            message = self._messages.get(timeout=max(0, deadline - time.monotonic()))
+            if message["type"] == "memory":
+                raise RuntimeError("Worker memory limit exceeded; state was discarded")
+            if message["type"] == "exit":
+                raise RuntimeError("Worker exited (possibly a memory limit); state was discarded")
+            if message["type"] == "result":
+                return message
+            if message["type"] != "call":
+                raise RuntimeError("Invalid worker response")
+            response = queue.Queue()
+            # A hung provider/tool cannot prevent termination of generated code.
+            threading.Thread(target=self._dispatch, args=(message, response), daemon=True).start()
+            self._send(response.get(timeout=max(0, deadline - time.monotonic())))
 
     def execute(self, code: str) -> ExecutionResult:
-        """Execute Python code in the sandboxed environment.
-
-        Args:
-            code: Python code to execute.
-
-        Returns:
-            ExecutionResult with stdout, stderr, error, and variables.
-        """
         self.execution_count += 1
-
-        # Capture stdout and stderr
-        stdout_buffer = io.StringIO()
-        stderr_buffer = io.StringIO()
-
-        error: str | None = None
-
         try:
-            with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
-                # Compile and execute
-                compiled = compile(code, "<repl>", "exec")
-                exec(compiled, self.globals)
-
-        except SyntaxError as e:
-            error = f"SyntaxError: {e.msg} (line {e.lineno})"
-        except Exception as e:
-            error = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
-
-        # Get captured output
-        stdout = stdout_buffer.getvalue()
-        stderr = stderr_buffer.getvalue()
-
-        # Truncate if necessary
-        if len(stdout) > self.max_output_chars:
-            stdout = stdout[: self.max_output_chars] + f"\n[Truncated at {self.max_output_chars} chars]"
-        if len(stderr) > self.max_output_chars:
-            stderr = stderr[: self.max_output_chars] + f"\n[Truncated at {self.max_output_chars} chars]"
-
-        # Get user-defined variables (exclude builtins and tools)
-        excluded_keys = {
-            "__builtins__", "__name__", "git_log", "git_show", "git_diff",
-            "git_blame", "read_file", "search_code", "get_file_at",
-            "list_files", "get_branches", "get_tags", "get_repo_stats",
-            "llm_query", "context_info", "re", "json", "Counter",
-            "defaultdict", "datetime", "timedelta",
-        }
-        user_vars = {
-            k: self._safe_repr(v)
-            for k, v in self.globals.items()
-            if k not in excluded_keys and not k.startswith("_")
-        }
-
-        return ExecutionResult(
-            stdout=stdout,
-            stderr=stderr,
-            error=error,
-            variables=user_vars,
-        )
-
-    def _safe_repr(self, value: Any, max_len: int = 1000) -> str:
-        """Get a safe string representation of a value.
-
-        Args:
-            value: Value to represent.
-            max_len: Maximum length of representation.
-
-        Returns:
-            String representation, truncated if necessary.
-        """
-        try:
-            r = repr(value)
-            if len(r) > max_len:
-                r = r[: max_len] + "..."
-            return r
-        except Exception:
-            return f"<{type(value).__name__}>"
-
-    def reset(self) -> None:
-        """Reset the REPL environment to initial state."""
-        self.sub_call_count = 0
-        self.execution_count = 0
-        self._setup_environment()
+            if len(code) > 100_000:
+                raise ValueError("Code exceeds 100,000 characters")
+            result = self._request(
+                {"operation": "execute", "code": code, "max_output_chars": self.max_output_chars}
+            )
+            result.pop("type")
+            return ExecutionResult(**result)
+        except queue.Empty:
+            self.close()
+            return ExecutionResult(
+                error=f"Timeout after {self.timeout_seconds}s; worker state discarded"
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.close()
+            return ExecutionResult(error=str(exc))
 
     def get_variable(self, name: str) -> Any:
-        """Get a variable from the REPL namespace.
-
-        Args:
-            name: Variable name.
-
-        Returns:
-            Variable value.
-
-        Raises:
-            KeyError: If variable doesn't exist.
-        """
-        if name not in self.globals:
-            raise KeyError(f"Variable '{name}' not found")
-        return self.globals[name]
+        try:
+            result = self._request({"operation": "get", "name": name})
+        except (queue.Empty, OSError, RuntimeError) as exc:
+            self.close()
+            raise RuntimeError("Unable to read worker variable") from exc
+        if result.get("missing"):
+            raise KeyError(name)
+        return result["value"]
 
     def set_variable(self, name: str, value: Any) -> None:
-        """Set a variable in the REPL namespace.
+        if name.startswith("_") or name in self._tool_names:
+            raise ValueError("Cannot replace private names or tools")
+        self._request({"operation": "set", "name": name, "value": value})
 
-        Args:
-            name: Variable name.
-            value: Variable value.
-        """
-        self.globals[name] = value
+    def close(self) -> None:
+        process, self._process = self._process, None
+        if process is not None:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    if process.poll() is None:
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
+            process.wait(timeout=5)
+            process.stdin.close()
+            process.stdout.close()
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
+
+    def reset(self) -> None:
+        self.close()
+        self.execution_count = 0
+        self.sub_call_count = 0
+
+    def __del__(self):
+        self.close()

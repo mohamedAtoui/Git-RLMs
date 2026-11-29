@@ -1,6 +1,5 @@
 """Tests for GitTools."""
 
-import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -195,9 +194,9 @@ class TestGitTools:
 
         # Get first two commit hashes
         log = tools.git_log(n=3)
-        lines = [l for l in log.strip().split("\n") if l]
+        lines = [line for line in log.strip().split("\n") if line]
         hash1 = lines[-1].split()[0]  # First commit
-        hash2 = lines[0].split()[0]   # Latest commit
+        hash2 = lines[0].split()[0]  # Latest commit
 
         diff = tools.git_diff(hash1, hash2)
         assert "main.py" in diff or "utils.py" in diff
@@ -225,3 +224,24 @@ class TestGitTools:
 
         assert "signature" in descriptions["git_log"]
         assert "description" in descriptions["git_log"]
+
+
+def test_sibling_and_symlink_paths_are_rejected(temp_git_repo):
+    tools = GitTools(temp_git_repo)
+    sibling = temp_git_repo.with_name(temp_git_repo.name + "-private")
+    sibling.mkdir(exist_ok=True)
+    secret = sibling / "secret.txt"
+    secret.write_text("private")
+    (temp_git_repo / "escape").symlink_to(sibling, target_is_directory=True)
+    for path in (str(secret), "escape/secret.txt", "../" + sibling.name + "/secret.txt"):
+        with pytest.raises(ValueError, match="outside repository"):
+            tools.read_file(path)
+    secret.unlink()
+    sibling.rmdir()
+
+
+def test_git_options_cannot_be_injected(temp_git_repo):
+    tools = GitTools(temp_git_repo)
+    with pytest.raises(ValueError, match="Invalid git reference"):
+        tools.git_diff("--output=/tmp/git-rlm-unwanted")
+    assert isinstance(tools.search_code("--help"), str)

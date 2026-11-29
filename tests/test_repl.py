@@ -3,12 +3,12 @@
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import Mock, MagicMock
+from unittest.mock import Mock
 
 import pytest
 
-from git_rlm.tools import GitTools
 from git_rlm.repl import GitREPL
+from git_rlm.tools import GitTools
 
 
 @pytest.fixture
@@ -270,3 +270,36 @@ print(sorted(data.keys()))
 
         assert result.success
         assert "['a', 'b', 'c']" in result.stdout
+
+
+def test_hard_deadline_discards_state(repl):
+    repl.timeout_seconds = 0.2
+    result = repl.execute("while True: pass")
+    assert not result.success
+    assert "Timeout" in result.error
+    assert repl._process is None
+    repl.timeout_seconds = 5
+    assert repl.execute("print(2 + 2)").stdout == "4\n"
+    repl.close()
+
+
+def test_heap_limit_returns_error(repl):
+    repl.memory_mb = 64
+    result = repl.execute("large = 'x' * (1024 * 1024 * 512)\nwhile True: pass")
+    assert not result.success
+    assert any(word in result.error for word in ("MemoryError", "Worker exited", "memory limit"))
+    repl.close()
+
+
+def test_private_introspection_blocked(repl):
+    result = repl.execute("print(read_file.__globals__)")
+    assert not result.success
+    assert "Private" in result.error
+
+
+def test_generated_code_never_executes_in_parent(repl, monkeypatch):
+    monkeypatch.setenv("GIT_RLM_PRIVATE_TEST", "must-not-be-inherited")
+    repl.execute("x = 42")
+    assert repl._process.pid != __import__("os").getpid()
+    assert not hasattr(repl, "globals")
+    repl.close()

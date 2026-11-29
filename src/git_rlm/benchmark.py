@@ -9,15 +9,32 @@ The comparison helps understand when RLM provides benefits over traditional prom
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from git_rlm.clients import create_client
 from git_rlm.config import GitRLMConfig
+from git_rlm.prompts import build_baseline_prompt
 from git_rlm.rlm import GitRLM
 from git_rlm.tools import GitTools
-from git_rlm.clients import create_client, BaseLLMClient
-from git_rlm.prompts import build_baseline_prompt
+
+
+@dataclass(frozen=True)
+class BenchmarkCase:
+    """A frozen question with an exact, externally verifiable answer."""
+
+    id: str
+    question: str
+    expected: str
+
+
+def grade_answer(answer: str | None, expected: str) -> bool:
+    """Exact text after whitespace/case normalization; no model-based grading."""
+    return (
+        answer is not None
+        and " ".join(answer.split()).casefold() == " ".join(expected.split()).casefold()
+    )
 
 
 @dataclass
@@ -47,6 +64,9 @@ class BenchmarkResult:
     turns: int = 0
     sub_calls: int = 0
     error: str | None = None
+    correct: bool | None = None
+    case_id: str | None = None
+    expected: str | None = None
 
 
 @dataclass
@@ -213,10 +233,26 @@ class BaselineLLM:
 
         # Extract potential search terms from query
         words = query.lower().split()
-        search_terms = [w for w in words if len(w) > 4 and w not in {
-            "about", "would", "could", "should", "which", "where",
-            "there", "their", "these", "those", "what's", "when's",
-        }]
+        search_terms = [
+            w
+            for w in words
+            if len(w) > 4
+            and w
+            not in {
+                "about",
+                "would",
+                "could",
+                "should",
+                "which",
+                "where",
+                "there",
+                "their",
+                "these",
+                "those",
+                "what's",
+                "when's",
+            }
+        ]
 
         # Search for each term
         for term in search_terms[:3]:  # Limit to 3 searches
@@ -268,7 +304,7 @@ class Benchmark:
         )
         self.baseline = BaselineLLM(self.repo_path, model=model)
 
-    def run_single(self, query: str) -> ComparisonResult:
+    def run_single(self, query: str, case: BenchmarkCase | None = None) -> ComparisonResult:
         """Run a single comparison between RLM and baseline.
 
         Args:
@@ -295,12 +331,25 @@ class Benchmark:
 
         # Run baseline
         baseline_result = self.baseline.query(query)
+        if case is not None:
+            for result in (rlm_result, baseline_result):
+                result.case_id = case.id
+                result.expected = case.expected
+                result.correct = result.success and grade_answer(result.answer, case.expected)
 
         return ComparisonResult(
             query=query,
             rlm_result=rlm_result,
             baseline_result=baseline_result,
         )
+
+    def run_cases(self, cases: list[BenchmarkCase]) -> list[ComparisonResult]:
+        """Run a fixed answer-key benchmark and save correctness separately."""
+        if len({case.id for case in cases}) != len(cases):
+            raise ValueError("Benchmark case IDs must be unique")
+        results = [self.run_single(case.question, case=case) for case in cases]
+        self._save_results(results)
+        return results
 
     def run_batch(
         self,
@@ -322,7 +371,10 @@ class Benchmark:
             result = self.run_single(query)
             results.append(result)
             print(f"  RLM: ${result.rlm_result.cost_usd:.4f}, {result.rlm_result.tokens} tokens")
-            print(f"  Baseline: ${result.baseline_result.cost_usd:.4f}, {result.baseline_result.tokens} tokens")
+            print(
+                f"  Baseline: ${result.baseline_result.cost_usd:.4f}, "
+                f"{result.baseline_result.tokens} tokens"
+            )
 
         if save_results:
             self._save_results(results)
@@ -356,6 +408,10 @@ class Benchmark:
                     "rlm": {
                         "answer": r.rlm_result.answer,
                         "success": r.rlm_result.success,
+                        "execution_success": r.rlm_result.success,
+                        "correct": r.rlm_result.correct,
+                        "case_id": r.rlm_result.case_id,
+                        "expected": r.rlm_result.expected,
                         "cost_usd": r.rlm_result.cost_usd,
                         "tokens": r.rlm_result.tokens,
                         "duration_seconds": r.rlm_result.duration_seconds,
@@ -366,6 +422,10 @@ class Benchmark:
                     "baseline": {
                         "answer": r.baseline_result.answer,
                         "success": r.baseline_result.success,
+                        "execution_success": r.baseline_result.success,
+                        "correct": r.baseline_result.correct,
+                        "case_id": r.baseline_result.case_id,
+                        "expected": r.baseline_result.expected,
                         "cost_usd": r.baseline_result.cost_usd,
                         "tokens": r.baseline_result.tokens,
                         "duration_seconds": r.baseline_result.duration_seconds,
@@ -399,8 +459,22 @@ class Benchmark:
         rlm_times = [r.rlm_result.duration_seconds for r in results]
         baseline_times = [r.baseline_result.duration_seconds for r in results]
 
+        def correctness(method):
+            graded = [
+                getattr(result, method + "_result")
+                for result in results
+                if getattr(result, method + "_result").correct is not None
+            ]
+            hits = sum(result.correct for result in graded)
+            return {
+                "n_graded": len(graded),
+                "n_correct": hits,
+                "accuracy": hits / len(graded) if graded else None,
+            }
+
         return {
             "rlm": {
+                **correctness("rlm"),
                 "total_cost": sum(rlm_costs),
                 "avg_cost": sum(rlm_costs) / len(rlm_costs),
                 "total_tokens": sum(rlm_tokens),
@@ -411,6 +485,7 @@ class Benchmark:
                 "avg_sub_calls": sum(r.rlm_result.sub_calls for r in results) / len(results),
             },
             "baseline": {
+                **correctness("baseline"),
                 "total_cost": sum(baseline_costs),
                 "avg_cost": sum(baseline_costs) / len(baseline_costs),
                 "total_tokens": sum(baseline_tokens),

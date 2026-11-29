@@ -4,13 +4,13 @@ import re
 import time
 from typing import Any
 
+from git_rlm.clients import create_client
 from git_rlm.config import GitRLMConfig
+from git_rlm.logger import RLMLogger
+from git_rlm.prompts import build_system_prompt
+from git_rlm.repl import GitREPL
 from git_rlm.result import RLMResult
 from git_rlm.tools import GitTools
-from git_rlm.repl import GitREPL
-from git_rlm.clients import create_client, BaseLLMClient
-from git_rlm.prompts import build_system_prompt
-from git_rlm.logger import RLMLogger
 
 
 class GitRLM:
@@ -45,6 +45,9 @@ class GitRLM:
             tools=self.tools,
             sub_llm=self.sub_llm,
             max_output_chars=config.max_tool_output_chars,
+            timeout_seconds=config.execution_timeout_seconds,
+            memory_mb=config.execution_memory_mb,
+            max_sub_calls=config.max_sub_calls,
         )
 
         # Logger (optional)
@@ -93,7 +96,10 @@ class GitRLM:
         # Initialize conversation
         messages: list[dict[str, str]] = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Please answer this question about the repository: {user_query}"},
+            {
+                "role": "user",
+                "content": f"Please answer this question about the repository: {user_query}",
+            },
         ]
 
         answer: str | None = None
@@ -109,7 +115,10 @@ class GitRLM:
 
             # Check sub-call limits
             if self.repl.sub_call_count > self.config.max_sub_calls:
-                error = f"Sub-call limit exceeded: {self.repl.sub_call_count} > {self.config.max_sub_calls}"
+                error = (
+                    f"Sub-call limit exceeded: {self.repl.sub_call_count} "
+                    f"> {self.config.max_sub_calls}"
+                )
                 break
 
             # Check timeout
@@ -142,11 +151,13 @@ class GitRLM:
                         output_tokens=response.output_tokens,
                         cost_usd=response.cost_usd,
                     )
-                trajectory.append({
-                    "turn": turn,
-                    "response": llm_content,
-                    "final": True,
-                })
+                trajectory.append(
+                    {
+                        "turn": turn,
+                        "response": llm_content,
+                        "final": True,
+                    }
+                )
                 break
 
             # Extract and execute code blocks
@@ -155,13 +166,15 @@ class GitRLM:
             if not code_blocks:
                 # No code and no final answer - prompt for action
                 messages.append({"role": "assistant", "content": llm_content})
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        "Please write Python code in a ```repl block to explore the repository, "
-                        "or provide your final answer using FINAL(your answer) or FINAL_VAR(variable_name)."
-                    ),
-                })
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Write Python in a ```repl block to explore, "
+                            "or answer with FINAL(text) or FINAL_VAR(name)."
+                        ),
+                    }
+                )
                 continue
 
             # Execute each code block
@@ -170,12 +183,14 @@ class GitRLM:
 
             for code in code_blocks:
                 result = self.repl.execute(code)
-                execution_results.append({
-                    "code": code,
-                    "stdout": result.stdout,
-                    "stderr": result.stderr,
-                    "error": result.error,
-                })
+                execution_results.append(
+                    {
+                        "code": code,
+                        "stdout": result.stdout,
+                        "stderr": result.stderr,
+                        "error": result.error,
+                    }
+                )
 
                 if result.error:
                     execution_outputs.append(f"Error:\n{result.error}")
@@ -198,22 +213,29 @@ class GitRLM:
                     cost_usd=response.cost_usd,
                 )
 
-            trajectory.append({
-                "turn": turn,
-                "response": llm_content,
-                "code_blocks": code_blocks,
-                "outputs": execution_outputs,
-            })
+            trajectory.append(
+                {
+                    "turn": turn,
+                    "response": llm_content,
+                    "code_blocks": code_blocks,
+                    "outputs": execution_outputs,
+                }
+            )
 
             # Add to conversation
             messages.append({"role": "assistant", "content": llm_content})
 
             # Format output for next turn
             output_text = "\n\n---\n\n".join(execution_outputs)
-            messages.append({
-                "role": "user",
-                "content": f"Output:\n```\n{output_text}\n```\n\nContinue exploring or provide your final answer.",
-            })
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Output:\n```\n{output_text}\n```\n\n"
+                        "Continue exploring or provide your final answer."
+                    ),
+                }
+            )
 
         else:
             # Loop completed without finding answer
@@ -225,9 +247,7 @@ class GitRLM:
         root_cost = self.root_llm.stats.total_cost_usd
         sub_cost = self.sub_llm.stats.total_cost_usd
         total_cost = root_cost + sub_cost
-        total_tokens = (
-            self.root_llm.stats.total_tokens + self.sub_llm.stats.total_tokens
-        )
+        total_tokens = self.root_llm.stats.total_tokens + self.sub_llm.stats.total_tokens
 
         # End logging session
         if self.logger:
@@ -240,6 +260,7 @@ class GitRLM:
                 total_sub_calls=self.repl.sub_call_count,
             )
 
+        self.repl.close()
         return RLMResult(
             answer=answer,
             error=error,
@@ -292,7 +313,7 @@ class GitRLM:
             Final answer string, or None if no final answer found.
         """
         # Check for FINAL_VAR() first (more specific)
-        match = re.search(r'FINAL_VAR\((\w+)\)', response)
+        match = re.search(r"FINAL_VAR\((\w+)\)", response)
         if match:
             var_name = match.group(1)
             try:
@@ -302,13 +323,13 @@ class GitRLM:
                 return f"Variable '{var_name}' not found in REPL namespace"
 
         # Check for FINAL() - handle multiline content
-        match = re.search(r'FINAL\((.*?)\)', response, re.DOTALL)
+        match = re.search(r"FINAL\((.*?)\)", response, re.DOTALL)
         if match:
             return match.group(1).strip()
 
         # Fallback: check for FINAL at end of response with content after
         # This handles cases where the model forgets the closing paren
-        match = re.search(r'FINAL\(([^)]+)$', response, re.DOTALL)
+        match = re.search(r"FINAL\(([^)]+)$", response, re.DOTALL)
         if match:
             return match.group(1).strip()
 
@@ -326,6 +347,6 @@ class GitRLM:
             List of code strings.
         """
         # Match ```repl or ```python blocks
-        pattern = r'```(?:repl|python)\s*\n(.*?)```'
+        pattern = r"```(?:repl|python)\s*\n(.*?)```"
         matches = re.findall(pattern, response, re.DOTALL)
         return [m.strip() for m in matches if m.strip()]
